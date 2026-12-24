@@ -58,7 +58,7 @@ async def test_rejection_and_bad_parameters(app, notes):
     await app.orders.on_paid(paid())
     assert status(app) == "failed"
     await app.orders.on_paid(paid("e2", "A2", link="не ссылка"))
-    assert status(app, "A2") == "attention"
+    assert status(app, "A2") == "waiting"
     assert any("нет баланса" in n for n in notes)
 
 

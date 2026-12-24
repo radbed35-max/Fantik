@@ -65,4 +65,4 @@ class FunPayAccount:
         return state
 
     def forget(self) -> None:
-        self.db.run("DELETE FROM settings WHERE key IN ('golden_key','funpay_state')")
+        self.db.run("DELETE FROM settings WHERE key IN ('golden_key','funpay_state','fp_account')")

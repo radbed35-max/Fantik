@@ -1,0 +1,264 @@
+"""Чаты и заказы настоящего FunPay по golden_key владельца.
+
+Официального API у FunPay нет. Адреса и формат запросов взяты из открытой библиотеки
+FunPayAPI проекта FunPay Cardinal (github.com/sidor0912/FunPayCardinal).
+"""
+
+import asyncio
+import json
+import re
+import time
+import unicodedata
+
+import aiohttp
+from bs4 import BeautifulSoup
+
+from database.db import Database
+
+from .base import Event, RaiseResult
+
+BASE = "https://funpay.com/"
+# Невидимый символ в начале сообщений бота, как в FunPay Cardinal.
+BOT_MARK = "\u2061"
+ORDERS_EVERY = 30
+
+
+class FunPayError(Exception):
+    pass
+
+
+def clean(text: str) -> str:
+    """Без пробелов и невидимых символов по краям."""
+    return "".join(c for c in text if unicodedata.category(c) != "Cf").strip()
+
+
+def parse_bookmarks(page: str) -> list[dict]:
+    chats = []
+    for item in BeautifulSoup(page, "html.parser").select("a.contact-item"):
+        node, last = item.get("data-name"), item.get("data-node-msg")
+        name = item.select_one(".media-user-name")
+        if node and last:
+            chats.append({"node": node, "last": int(last), "buyer": name.get_text(strip=True) if name else "покупатель"})
+    return chats
+
+
+def message_text(fragment: str) -> str:
+    body = BeautifulSoup(fragment.replace("<br />", "\n").replace("<br>", "\n"), "html.parser")
+    text = body.select_one(".chat-msg-text")
+    if text:
+        return clean(text.get_text())
+    return "[изображение]" if body.select_one(".chat-img-link") else ""
+
+
+def parse_sales(page: str) -> list[dict]:
+    """Оплаченные заказы со страницы «Мои продажи»."""
+    soup = BeautifulSoup(page, "html.parser")
+    if not soup.select_one(".user-link-name"):
+        raise FunPayError("FunPay не принял golden_key")
+    orders = []
+    for item in soup.select("a.tc-item.info"):
+        number = item.select_one(".tc-order")
+        description = item.select_one(".order-desc div")
+        if not number or not description:
+            raise FunPayError("неизвестная разметка страницы продаж")
+        orders.append({"id": number.get_text(strip=True).lstrip("#"), "description": description.get_text(strip=True)})
+    return orders
+
+
+def match_lot(description: str, lots) -> str:
+    """ID лота по описанию заказа. Пусто, если подходящего нет или их несколько."""
+    norm = lambda s: " ".join(s.split()).lower()
+    text = norm(description)
+    found = [(len(t), lot["id"]) for lot in lots if (t := norm(lot["title"])) and (text == t or text.startswith(t + ","))]
+    if not found:
+        return ""
+    longest = max(size for size, _ in found)
+    best = [lot_id for size, lot_id in found if size == longest]
+    return best[0] if len(best) == 1 else ""
+
+
+class LiveFunPay:
+    is_mock = False
+
+    def __init__(self, db: Database, account):
+        self.db, self.account = db, account
+        self._key = self._csrf = self._phpsessid = ""
+        self._user_id = 0
+        self._orders_at = 0.0
+        self._http: aiohttp.ClientSession | None = None
+        self._login_lock = asyncio.Lock()
+
+    @property
+    def name(self) -> str:
+        return "настоящий сайт" if self.account.saved else "не подключены (нужен golden_key)"
+
+    # ---------- запросы ----------
+
+    async def _request(self, method: str, path: str, **kwargs) -> str:
+        if self._http is None:
+            self._http = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=20), cookie_jar=aiohttp.DummyCookieJar())
+        url = BASE + path
+        for _ in range(3):
+            cookies = f"golden_key={self._key}" + (f"; PHPSESSID={self._phpsessid}" if self._phpsessid else "")
+            headers = {"User-Agent": "Mozilla/5.0", "Cookie": cookies, **kwargs.get("headers", {})}
+            async with self._http.request(
+                    method, url, data=kwargs.get("data"), headers=headers, allow_redirects=False) as response:
+                if "PHPSESSID" in response.cookies:
+                    self._phpsessid = response.cookies["PHPSESSID"].value
+                if response.status in (301, 302) and method == "GET":
+                    url = response.headers.get("Location", "")
+                    # Ключ отправляется только на funpay.com; переход на вход означает отказ.
+                    if url.startswith(BASE) and not url.endswith("account/login"):
+                        continue
+                if response.status != 200:
+                    self._csrf = ""  # в следующий раз войдём заново
+                    raise FunPayError(f"HTTP {response.status}")
+                return await response.text()
+        raise FunPayError("слишком много перенаправлений")
+
+    async def _api(self, path: str, **kwargs):
+        answer = json.loads(await self._request(kwargs.pop("method", "GET"), path, **kwargs))
+        if answer.get("status") != "SUCCESS":
+            self._csrf = ""
+            raise FunPayError("FunPay отклонил запрос")
+        return answer["data"]
+
+    async def _login(self) -> None:
+        async with self._login_lock:
+            key = self.account.key()
+            if not key:
+                raise FunPayError("golden_key не задан")
+            if key == self._key and self._csrf:
+                return
+            self._key, self._phpsessid = key, ""
+            data = await self._api("api/account/get", headers={"Accept": "application/json"})
+            self._user_id, self._csrf = int(data["user_id"]), data["session"]["csrf_token"]
+
+    async def _runner(self, objects: list, request=None) -> dict:
+        form = {"objects": json.dumps(objects), "request": json.dumps(request) if request else "False",
+                "csrf_token": self._csrf}
+        return json.loads(await self._request("POST", "runner/", data=form, headers={
+            "X-Requested-With": "XMLHttpRequest", "Accept": "*/*"}))
+
+    async def _order(self, order_id: str) -> dict:
+        data = await self._api("api/orders/get", method="POST", headers={
+            "Content-Type": "application/json", "Accept-Language": "ru"},
+            data=json.dumps({"order_uids": [order_id], "include": ["details", "users"]}))
+        return data[order_id]
+
+    # ---------- события ----------
+
+    async def poll(self) -> list[Event]:
+        if not self.account.saved:
+            return []
+        await self._login()
+        answer = await self._runner([{"type": "chat_bookmarks", "id": self._user_id, "tag": "", "data": False}])
+        chats = next((parse_bookmarks(o["data"]["html"]) for o in answer["objects"]
+                      if o.get("type") == "chat_bookmarks" and o.get("data")), [])
+        if self.db.get("fp_account") != str(self._user_id):
+            await self._start(chats)
+            return []
+        events = await self._messages(chats)
+        if time.time() - self._orders_at >= ORDERS_EVERY:
+            self._orders_at = time.time()
+            try:
+                events += await self._orders()
+            except Exception as error:
+                self.db.log("error", "funpay", f"заказы: {type(error).__name__}")
+        return events
+
+    async def _start(self, chats: list[dict]) -> None:
+        """Первое подключение: всё, что уже есть, не обрабатываем (без ответов и накрутки задним числом)."""
+        for order in parse_sales(await self._request("GET", "orders/trade?state=paid")):
+            self.db.claim_event(f"order:{order['id']}")
+        self.db.run("DELETE FROM settings WHERE key LIKE 'fp_seen:%'")
+        self.db.set("fp_baseline", str(max((c["last"] for c in chats), default=0)))
+        self.db.set("fp_account", str(self._user_id))
+        self.db.log("info", "funpay", "чаты и заказы подключены")
+
+    async def _messages(self, chats: list[dict]) -> list[Event]:
+        events = []
+        baseline = int(self.db.get("fp_baseline") or 0)
+        for chat in chats:
+            seen = int(self.db.get(f"fp_seen:{chat['node']}") or baseline)
+            if chat["last"] <= seen:
+                continue
+            try:
+                history = json.loads(await self._request(
+                    "GET", f"chat/history?node={chat['node']}&last_message=99999999999999999999",
+                    headers={"X-Requested-With": "XMLHttpRequest"}))
+                new = [m for m in history["chat"]["messages"] if int(m["id"]) > seen]
+                texts, last = [], seen
+                for message in new:
+                    last = max(last, int(message["id"]))
+                    if int(message["author"]) == self._user_id:
+                        texts = []  # на прежние вопросы уже ответили
+                    elif int(message["author"]) and (text := message_text(message["html"])):
+                        texts.append(text)
+                if texts:
+                    events.append(Event(f"msg:{last}", "message", chat["node"], chat["buyer"],
+                                        "\n".join(texts)[-2000:], await self._viewing(chat["node"])))
+                self.db.set(f"fp_seen:{chat['node']}", str(max(last, chat["last"])))
+            except Exception as error:
+                self.db.log("error", "funpay", f"чат не прочитан: {type(error).__name__}")
+        return events
+
+    async def _viewing(self, node: str) -> str:
+        """ID лота, который сейчас смотрит покупатель, чтобы ИИ отвечал по его описанию."""
+        try:
+            buyer = next(i for i in node.split("-")[1:] if i != str(self._user_id))
+            answer = await self._runner([{"type": "c-p-u", "id": buyer, "tag": "", "data": False}])
+            data = next(o["data"] for o in answer["objects"] if o.get("type") == "c-p-u")
+            found = re.search(r"lots/offer\?id=(\d+)", data["html"]["desktop"])
+            return found.group(1) if found else ""
+        except Exception:
+            return ""
+
+    async def _orders(self) -> list[Event]:
+        events = []
+        lots = self.db.all("SELECT id,title FROM lots")
+        for sale in parse_sales(await self._request("GET", "orders/trade?state=paid")):
+            event_id = f"order:{sale['id']}"
+            if self.db.one("SELECT 1 FROM events WHERE id=?", event_id):
+                continue
+            try:
+                order = await self._order(sale["id"])
+            except Exception as error:  # один непрочитанный заказ не должен задерживать остальные
+                self.db.log("error", "funpay", f"заказ {sale['id']}: {type(error).__name__}")
+                continue
+            details = order.get("type_data") or {}
+            fields = " ".join(str(f.get("value", "")) for f in (details.get("fields") or {}).values())
+            events.append(Event(
+                event_id, "order_paid", order["chat"]["node_name"], order["buyer"].get("name") or "покупатель",
+                lot_id=match_lot(sale["description"], lots), order_id=sale["id"],
+                params={"link": fields, "amount": details.get("amount") or 1},
+                price=float(order["amount"]) if order.get("currency", "").lower() in ("rub", "₽") else None))
+        return events
+
+    # ---------- действия ----------
+
+    async def is_paid(self, order_id: str) -> bool:
+        """Заказ всё ещё оплачен (не возвращён и не закрыт)."""
+        await self._login()
+        return (await self._order(order_id))["status"] == "paid"
+
+    async def send_message(self, chat_id: str, text: str) -> None:
+        await self._login()
+        answer = await self._runner(
+            [{"type": "chat_node", "id": chat_id, "tag": "", "data": {"node": chat_id, "last_message": 0, "content": ""}}],
+            {"action": "chat_message", "data": {"node": chat_id, "last_message": 0, "content": BOT_MARK + text}})
+        response = answer.get("response")
+        if not response or response.get("error"):
+            raise FunPayError("сообщение не доставлено")
+
+    async def raise_lot(self, lot_id: str) -> RaiseResult:
+        return RaiseResult(False, 86400, "поднятие на настоящем FunPay пока не сделано")
+
+    async def ping(self) -> bool:
+        await self._login()
+        return True
+
+    async def close(self) -> None:
+        if self._http:
+            await self._http.close()

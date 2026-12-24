@@ -10,12 +10,24 @@ from services.assistant import Assistant
 from services.notify import Notifier
 
 STATUS_NAMES = {
-    "new": "🆕 новый", "sending": "📤 отправляется", "in_progress": "⏳ выполняется",
+    "new": "🆕 новый", "waiting": "🔗 ждёт ссылку", "sending": "📤 отправляется", "in_progress": "⏳ выполняется",
     "completed": "✅ выполнен", "failed": "❌ ошибка", "unknown": "❓ неизвестный исход",
     "attention": "⚠️ нужна проверка", "closed": "🗄 закрыт",
 }
 LINK_RE = re.compile(r"^https://[^\s/]+\.[^\s/]+(/\S*)?$")
 MAX_QUANTITY = 1_000_000
+ANY_LINK = re.compile(
+    r"https?://[^\s<>\"]+|(?<![\w.@/])(?:[a-z0-9-]+\.)+(?:com|me|ru|net|org|tv|be|cc|io|gg|ly)/[^\s<>\"]+", re.I)
+ASK_LINK = "Спасибо за заказ! Пришлите одним сообщением ссылку (https://…), на которую нужно выполнить заказ."
+
+
+def find_link(text: str) -> str:
+    """Первая ссылка из сообщения покупателя в виде https://…, кроме ссылок на сам FunPay."""
+    for link in ANY_LINK.findall(text or ""):
+        link = re.sub(r"^(http://|https://)?", "https://", link.rstrip(".,;:!?)»"), flags=re.I)
+        if LINK_RE.match(link) and "funpay.com" not in link.lower():
+            return link
+    return ""
 
 
 class Orders:
@@ -38,11 +50,12 @@ class Orders:
         quantity = str(event.params.get("quantity", "")).strip()
         lot = self.db.one("SELECT * FROM lots WHERE id=?", event.lot_id)
         if not quantity and lot and lot["quantity"]:
-            quantity = str(lot["quantity"])
+            # quantity лота — за одну купленную штуку
+            quantity = str(int(lot["quantity"] * float(event.params.get("amount", 1))))
         cur = self.db.run(
             "INSERT OR IGNORE INTO orders(funpay_id,chat_id,buyer,lot_id,link,quantity,status,price,created,updated) "
             "VALUES(?,?,?,?,?,?,'new',?,?,?)",
-            event.order_id, event.chat_id, event.buyer, event.lot_id, str(event.params.get("link", "")).strip(),
+            event.order_id, event.chat_id, event.buyer, event.lot_id, find_link(str(event.params.get("link", ""))),
             int(quantity) if quantity.isdecimal() else None, event.price, now, now,
         )
         if cur.rowcount != 1:
@@ -53,11 +66,21 @@ class Orders:
     def problem(self, order, lot) -> str:
         if not lot or not lot["service_id"]:
             return "лот не привязан к услуге поставщика"
-        if not LINK_RE.match(order["link"] or ""):
-            return "нет корректной ссылки (нужна https://…)"
         if not order["quantity"] or not 0 < order["quantity"] <= MAX_QUANTITY:
             return "не задано корректное количество"
         return ""
+
+    async def take_link(self, event: Event) -> bool:
+        """Ссылка от покупателя для заказа, который её ждёт. True — сообщение обработано."""
+        order = self.db.one("SELECT * FROM orders WHERE chat_id=? AND status='waiting' ORDER BY id", event.chat_id)
+        link = find_link(event.text)
+        if not order or not link:
+            return False
+        claimed = self.db.run("UPDATE orders SET status='new', link=? WHERE id=? AND status='waiting'", link, order["id"])
+        if claimed.rowcount == 1:
+            self.set_status(order["id"], "new", "получена ссылка")
+            await self.execute(order["id"])
+        return True
 
     async def execute(self, order_id: int) -> None:
         if not self.db.active("mod_orders"):
@@ -69,6 +92,20 @@ class Orders:
         if problem := self.problem(order, lot):
             self.set_status(order_id, "attention", problem)
             await self.notify("provider", f"⚠️ Заказ {order['funpay_id']}: {problem}")
+            return
+        if not LINK_RE.match(order["link"] or ""):
+            self.set_status(order_id, "waiting", "ждём ссылку от покупателя")
+            await self.tell_buyer(order, ASK_LINK)
+            await self.notify("execution", f"🔗 Заказ {order['funpay_id']}: запросил у покупателя ссылку")
+            return
+        try:
+            paid = await self.assistant.funpay.is_paid(order["funpay_id"])
+        except Exception as error:
+            self.db.log("error", "funpay", f"заказ {order['funpay_id']}: не проверен ({type(error).__name__})")
+            return  # останется «новым», повторим позже
+        if not paid:
+            self.set_status(order_id, "closed", "на FunPay заказ уже не оплачен (возврат или закрыт)")
+            await self.notify("provider", f"⚠️ Заказ {order['funpay_id']} уже не оплачен, накрутку не запускаю")
             return
         # Атомарный захват: только один обработчик получит rowcount == 1.
         claimed = self.db.run("UPDATE orders SET status='sending' WHERE id=? AND status='new'", order_id)
@@ -109,6 +146,8 @@ class Orders:
             return "Сверка нужна только для неизвестного исхода"
         try:
             provider_id = await self.provider.find_by_ref(order["funpay_id"])
+        except ProviderError as error:
+            return str(error)
         except Exception as error:
             return f"Поставщик не ответил: {type(error).__name__}"
         if not provider_id:
@@ -126,6 +165,8 @@ class Orders:
         if order["status"] == "unknown":
             try:
                 found = await self.provider.find_by_ref(order["funpay_id"])
+            except ProviderError as error:
+                return f"Не могу проверить первую отправку: {error}"
             except Exception as error:
                 return f"Не могу проверить первую отправку: {type(error).__name__}"
             if found:
