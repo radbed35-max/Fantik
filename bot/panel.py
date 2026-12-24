@@ -20,12 +20,13 @@ NOTIFICATIONS = {
     "n_provider": "Ошибки поставщика", "n_handover": "Передача диалога",
     "n_raise": "Поднятие лотов", "n_connection": "Соединение",
 }
-TOGGLES = {"emergency_stop", "mod_orders", "mod_messages", "mod_lots",
+TOGGLES = {"emergency_stop", "mod_orders", "mod_messages", "mod_lots", "lot_sync",
            "auto_replies", "reply_presale", "reply_orders", "draft_only", *NOTIFICATIONS}
 KB_TOPICS = {**{k: v for k, v in TOPIC_NAMES.items() if k not in ("greeting", "status")}, "general": "общее"}
 PAGE = 8
 
 PROMPTS = {
+    "profile": "Отправьте ссылку на свой профиль FunPay, например https://funpay.com/users/123456/",
     "golden_key": (
         "Отправьте golden_key одним сообщением. Я сразу удалю его из чата.\n\n"
         "Где взять: войдите на funpay.com в браузере → инструменты разработчика → Application (Хранилище) → "
@@ -269,19 +270,42 @@ class Panel:
             alive = "доступен" if await self.app.provider.ping() else "недоступен"
         except Exception:
             alive = "недоступен"
-        lots = self.db.all("SELECT * FROM lots ORDER BY title")
-        body = "\n".join(
-            f"{l['title']}: " + (f"услуга {l['service_id']}, {l['quantity']} шт." if l["service_id"] else "не привязан")
-            for l in lots) or "Сначала добавьте лоты."
+        lots = self.db.all("SELECT * FROM lots ORDER BY service_id IS NULL, title")
+        bound = [f"{cut(l['title'], 60)}: услуга {l['service_id']}, {l['quantity']} шт." for l in lots if l["service_id"]]
+        body = "\n".join(bound[:30]) or ("Ни один лот не привязан." if lots else "Сначала добавьте лоты.")
+        if len(lots) > 15:
+            body += "\n\nОстальные лоты привязываются на экране самого лота."
         return f"🔌 Поставщик: {self.app.provider.name}, {alive}\n\n{body}", [
             [(f"Привязать: {l['title']}", f"input:lot_service:{l['id']}")] for l in lots[:15]
         ] + [[("📈 Лоты", "lots")], HOME]
 
-    async def lots(self, _=""):
-        rows = self.db.all("SELECT * FROM lots ORDER BY title LIMIT 30")
-        return ("📈 Лоты" if rows else "📈 Лотов пока нет"), [
-            [(f"{mark(l['raise_enabled'])} {l['title']}", f"lot:{l['id']}")] for l in rows
-        ] + [[("➕ Добавить лот", "input:lot_add")], HOME]
+    async def lots(self, arg=""):
+        offset = int(arg or 0)
+        total = self.db.one("SELECT COUNT(*) FROM lots")[0]
+        rows = self.db.all("SELECT * FROM lots ORDER BY title, id LIMIT ? OFFSET ?", PAGE, offset)
+        buttons = [[(f"{mark(l['raise_enabled'])} {l['title']}", f"lot:{l['id']}")] for l in rows]
+        nav = []
+        if offset:
+            nav.append(("⬅️", f"lots:{max(0, offset - PAGE)}"))
+        if offset + PAGE < total:
+            nav.append(("➡️", f"lots:{offset + PAGE}"))
+        sync = self.app.lot_sync
+        profile = f"https://funpay.com/users/{sync.user_id}/" if sync.user_id else "не указан"
+        text = f"📈 Лоты: {total}\n\nПрофиль FunPay: {profile}\nКопирование: {sync.state()}"
+        return text, buttons + ([nav] if nav else []) + [
+            [("📥 Скопировать с FunPay", "lot_copy")],
+            [self.switch("lot_sync", "Копировать автоматически")],
+            [("🔗 Мой профиль", "input:profile"), ("➕ Добавить вручную", "input:lot_add")], HOME]
+
+    async def lot_copy(self, _=""):
+        await self.app.lot_sync.sync()
+        if not self.app.lot_sync.user_id:
+            return await self.input("profile")
+        return await self.lots()
+
+    async def in_profile(self, text, _):
+        self.app.lot_sync.set_profile(text)
+        return await self.lot_copy()
 
     async def lot(self, arg):
         l = self.db.one("SELECT * FROM lots WHERE id=?", arg)
@@ -373,7 +397,7 @@ class Panel:
         account = self.app.account
         text = (
             f"🔑 Аккаунт FunPay: {account.state}\n\n"
-            "Пока бот только проверяет вход. Заказы, сообщения и поднятие лотов работают в тестовом режиме."
+            "Ключ нужен для проверки входа. Лоты копируются из профиля; заказы, сообщения и поднятие работают в тестовом режиме."
         )
         rows = [[("✍️ Заменить golden_key" if account.saved else "✍️ Вставить golden_key", "input:golden_key")]]
         if account.saved:
@@ -418,6 +442,8 @@ class Panel:
         self.db.toggle(key)
         if key in NOTIFICATIONS:
             return await self.notify()
+        if key == "lot_sync":
+            return await self.lots()
         if key.startswith("mod_") or key == "emergency_stop":
             return await self.settings()
         return await self.ai()
@@ -429,7 +455,7 @@ class Panel:
 
     ROUTES = (
         "home orders order ask_retry retry reconcile close dialogs dialog take release drafts draft_send "
-        "draft_drop rate ai cycle kb kb_topics kb_del ratings services lots lot lot_toggle lot_raise "
+        "draft_drop rate ai cycle kb kb_topics kb_del ratings services lots lot lot_copy lot_toggle lot_raise "
         "lot_ask_del lot_del stats notify logs logs_clear settings golden golden_check golden_ask_del golden_del "
         "diagnostics sim_complete input"
     ).split()
