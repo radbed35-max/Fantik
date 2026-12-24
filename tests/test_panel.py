@@ -4,13 +4,20 @@ import datetime
 
 from aiogram import Bot
 from aiogram.client.session.base import BaseSession
+from aiogram.methods import DeleteMessage
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
 from bot.panel import Panel, build_dispatcher
 from integrations.funpay.base import Event
+from integrations.funpay.session import Account
 from scheduler.runner import Scheduler
 
 OWNER = 6620385107
+GOLDEN = "abc123def456ghi789jkl012mno345pq"
+
+
+async def logged_in(key):
+    return Account(42, "Seller")
 
 
 class Session(BaseSession):
@@ -74,6 +81,8 @@ async def test_every_button_has_a_working_handler(app):
     await app.assistant.on_message(Event(
         "m", "message", "c2", "Пётр", text="Сколько стоит?", lot_id="1"))
     app.db.run("INSERT INTO kb(topic,text) VALUES('timing','сутки')")
+    app.account.check = logged_in
+    await app.account.save(GOLDEN)
     seen, queue = set(), ["home"]
     while queue:
         data = queue.pop()
@@ -111,3 +120,28 @@ async def test_text_flows(app):
     assert len(app.provider.orders) == 1
     await enter("input:reply:1", "Добрый день")
     assert app.funpay.sent[-1][1] == "Добрый день"
+
+
+def deleted(client):
+    return sum(isinstance(r, DeleteMessage) for r in client.session.requests)
+
+
+async def test_golden_key_is_entered_checked_and_removed_from_chat(app):
+    client = Client(app)
+    app.account.check = logged_in
+    await client.screen(data="input:golden_key")
+    text, _ = await client.screen(text=GOLDEN)
+    assert "Seller (ID 42)" in text and GOLDEN not in text and deleted(client) == 1
+    assert app.account.key() == GOLDEN
+    assert all(GOLDEN not in str(tuple(row)) for row in app.db.all("SELECT * FROM settings"))
+    await client.screen(data="golden_del")
+    assert not app.account.saved
+
+
+async def test_stray_key_is_deleted_and_bad_input_rejected(app):
+    client = Client(app)
+    await client.screen(text=GOLDEN)  # например, после перезапуска
+    assert deleted(client) == 1 and not app.account.saved
+    await client.screen(data="input:golden_key")
+    text, _ = await client.screen(text="не ключ")
+    assert "Не получилось" in text and deleted(client) == 2 and not app.account.saved
