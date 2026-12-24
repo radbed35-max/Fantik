@@ -103,7 +103,7 @@ class LiveFunPay:
         if self._http is None:
             self._http = aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=20), cookie_jar=aiohttp.DummyCookieJar())
-        url, where = BASE + path, path.split("?")[0]
+        url, where = BASE + path, path.split("?")[0] or "главная"
         for _ in range(3):
             cookies = f"golden_key={self._key}" + (f"; PHPSESSID={self._phpsessid}" if self._phpsessid else "")
             headers = {"User-Agent": "Mozilla/5.0", "Cookie": cookies, **kwargs.get("headers", {})}
@@ -140,8 +140,15 @@ class LiveFunPay:
             if key == self._key and self._csrf:
                 return
             self._key, self._phpsessid = key, ""
-            data = await self._api("api/account/get", headers={"Accept": "application/json"})
-            self._user_id, self._csrf = int(data["user_id"]), data["session"]["csrf_token"]
+            # Та же главная страница, что и при проверке входа: api/account/get отвечал 403.
+            page = await self._request("GET", "")
+            found = BeautifulSoup(page, "html.parser").find("body", attrs={"data-app-data": True})
+            if not found:
+                raise FunPayError("главная: неизвестная разметка")
+            data = json.loads(found["data-app-data"])
+            if not int(data["userId"]):
+                raise FunPayError("FunPay не принял golden_key: вход не выполнен")
+            self._user_id, self._csrf = int(data["userId"]), data["csrf-token"]
 
     async def _runner(self, objects: list, request=None) -> dict:
         form = {"objects": json.dumps(objects), "request": json.dumps(request) if request else "False",

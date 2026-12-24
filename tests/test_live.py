@@ -14,13 +14,14 @@ NODE = "users-7-42"
 class FakeSite:
     def __init__(self):
         self.last = 100
+        self.user_id = 42
         self.messages = [{"id": 100, "author": 7, "html": '<div class="chat-msg-text">старое</div>'}]
         self.sales = ["OLD00001"]
         self.sent = []
 
     async def __call__(self, method, path, **kwargs):
-        if path == "api/account/get":
-            return json.dumps({"status": "SUCCESS", "data": {"user_id": 42, "session": {"csrf_token": "c"}}})
+        if path == "":
+            return f'<body data-app-data="{{&quot;userId&quot;:{self.user_id},&quot;csrf-token&quot;:&quot;c&quot;}}">' 
         if path == "api/orders/get":
             number = json.loads(kwargs["data"])["order_uids"][0]
             return json.dumps({"status": "SUCCESS", "data": {number: {
@@ -180,3 +181,10 @@ async def test_broken_sales_page_does_not_block_chats_and_error_is_shown(app, ll
     client._request = refused
     await cycle(app, client)
     assert "HTTP 400" in client.name
+
+
+async def test_rejected_key_is_reported(app):
+    client, site = await live(app)
+    site.user_id = 0
+    await cycle(app, client)
+    assert "не принял golden_key" in client.name and not site.sent
