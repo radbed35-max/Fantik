@@ -83,6 +83,13 @@ async def test_every_button_has_a_working_handler(app):
     app.db.run("INSERT INTO kb(topic,text) VALUES('timing','сутки')")
     app.account.check = logged_in
     await app.account.save(GOLDEN)
+
+    async def fetch(path):
+        return "<body data-app-data>"
+
+    app.lot_sync.fetch = fetch
+    for n in range(10):  # чтобы появились кнопки страниц
+        app.db.run("INSERT INTO lots(id,title) VALUES(?,?)", f"p{n}", f"Лот {n}")
     seen, queue = set(), ["home"]
     while queue:
         data = queue.pop()

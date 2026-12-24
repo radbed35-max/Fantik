@@ -38,6 +38,10 @@ MIGRATIONS = [
         id INTEGER PRIMARY KEY, level TEXT NOT NULL, source TEXT NOT NULL,
         text TEXT NOT NULL, ts REAL NOT NULL);
     """,
+    """
+    ALTER TABLE lots ADD COLUMN from_funpay INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE lots ADD COLUMN described_at REAL;
+    """,
 ]
 
 DEFAULT_SETTINGS = {
@@ -46,6 +50,7 @@ DEFAULT_SETTINGS = {
     "mod_orders": "1",
     "mod_messages": "1",
     "mod_lots": "1",
+    "lot_sync": "1",
     # ИИ
     "auto_replies": "1",
     "reply_presale": "1",

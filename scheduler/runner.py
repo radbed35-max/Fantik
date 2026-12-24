@@ -77,6 +77,7 @@ class Scheduler:
             ("orders", 30, self.app.orders.process_new),
             ("statuses", 30, self.app.orders.check_statuses),
             ("lots", 30, self.app.lots.run_due),
+            ("lot-sync", 30, self.app.lot_sync.tick),
             ("backup", 6 * 3600, self.backup),
         ):
             self.tasks.add(asyncio.create_task(self.loop(name, seconds, job)))

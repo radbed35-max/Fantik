@@ -57,6 +57,7 @@ class FunPayAccount:
             state = f"не удалось проверить ({type(error).__name__})"
         else:
             if account:
+                self.db.set("funpay_user_id", str(account.user_id))
                 state = f"вход выполнен: {account.username or 'без имени'} (ID {account.user_id})"
             else:
                 state = "FunPay не принял ключ"
