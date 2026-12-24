@@ -8,6 +8,7 @@ from integrations.funpay.mock import MockFunPay
 from integrations.llm.client import GroqLLM
 from integrations.provider.mock import MockProvider
 from services.assistant import Assistant
+from services.funpay_account import FunPayAccount
 from services.lots.service import Lots
 from services.notify import Notifier
 from services.orders.service import Orders
@@ -24,6 +25,7 @@ class App:
     assistant: Assistant
     orders: Orders
     lots: Lots
+    account: FunPayAccount
 
 
 def build_app(config: Config, send_to_owner, db: Database | None = None, llm=None) -> App:
@@ -35,4 +37,5 @@ def build_app(config: Config, send_to_owner, db: Database | None = None, llm=Non
     return App(
         config, db, funpay, provider, llm, notify, assistant,
         Orders(db, provider, assistant, notify), Lots(db, funpay, notify),
+        FunPayAccount(db, config.bot_token),
     )

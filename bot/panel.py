@@ -8,6 +8,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from services.ai_guard.guard import TOPIC_NAMES
+from services.funpay_account import looks_like_key
 from services.orders.service import STATUS_NAMES
 
 TONE = {"neutral": "нейтральный", "friendly": "дружелюбный", "business": "деловой"}
@@ -25,6 +26,12 @@ KB_TOPICS = {**{k: v for k, v in TOPIC_NAMES.items() if k not in ("greeting", "s
 PAGE = 8
 
 PROMPTS = {
+    "golden_key": (
+        "Отправьте golden_key одним сообщением. Я сразу удалю его из чата.\n\n"
+        "Где взять: войдите на funpay.com в браузере → инструменты разработчика → Application (Хранилище) → "
+        "Cookies → funpay.com → golden_key.\n\n"
+        "⚠️ Этот ключ даёт полный доступ к аккаунту FunPay. Никому другому его не передавайте."
+    ),
     "test_ai": "Напишите вопрос покупателя. Можно начать с ID лота: «lot:123 сколько стоит?». Покупателю ничего не уйдёт.",
     "kb_add": "Напишите утверждённый факт. Для конкретного лота начните с его ID: «lot:123 Выполняем за 24 часа».",
     "reply": "Напишите ответ покупателю одним сообщением.",
@@ -76,7 +83,8 @@ class Panel:
         llm = "ключ задан" if self.app.llm.configured else "нет LLM_API_KEY"
         mode = "только черновики" if self.db.flag("draft_only") else "отправка покупателям"
         text = (
-            f"{stop}\n\nFunPay: {self.app.funpay.name}\nПоставщик: {self.app.provider.name}\n"
+            f"{stop}\n\nАккаунт FunPay: {self.app.account.state}\n"
+            f"Заказы и сообщения FunPay: {self.app.funpay.name}\nПоставщик: {self.app.provider.name}\n"
             f"ИИ: {llm}; режим: {mode}\n\n"
             f"Заказов в работе: {count('SELECT COUNT(*) FROM orders WHERE status IN (\"new\",\"sending\",\"in_progress\")')}\n"
             f"Требуют внимания: {count('SELECT COUNT(*) FROM orders WHERE status IN (\"failed\",\"unknown\",\"attention\")')}\n"
@@ -353,12 +361,35 @@ class Panel:
             [self.switch("mod_orders", "Обработка заказов")],
             [self.switch("mod_messages", "Сообщения покупателям")],
             [self.switch("mod_lots", "Поднятие лотов")],
+            [("🔑 Аккаунт FunPay", "golden")],
             [("🩺 Диагностика", "diagnostics")],
         ]
         if self.app.funpay.is_mock:
             rows.append([("🧪 Сообщение покупателя", "input:sim_message"), ("🧪 Заказ", "input:sim_order")])
             rows.append([("🧪 Завершить тестовые заказы", "sim_complete")])
         return "⚙️ Настройки", rows + [HOME]
+
+    async def golden(self, _=""):
+        account = self.app.account
+        text = (
+            f"🔑 Аккаунт FunPay: {account.state}\n\n"
+            "Пока бот только проверяет вход. Заказы, сообщения и поднятие лотов работают в тестовом режиме."
+        )
+        rows = [[("✍️ Заменить golden_key" if account.saved else "✍️ Вставить golden_key", "input:golden_key")]]
+        if account.saved:
+            rows.append([("🔄 Проверить вход", "golden_check"), ("🗑 Удалить ключ", "golden_ask_del")])
+        return text, rows + [[("⬅️ Настройки", "settings")], HOME]
+
+    async def golden_check(self, _=""):
+        await self.app.account.verify()
+        return await self.golden()
+
+    async def golden_ask_del(self, _=""):
+        return "Удалить сохранённый golden_key?", [[("Да, удалить", "golden_del"), ("Отмена", "golden")]]
+
+    async def golden_del(self, _=""):
+        self.app.account.forget()
+        return await self.golden()
 
     async def diagnostics(self, _=""):
         async def check(client):
@@ -399,7 +430,8 @@ class Panel:
     ROUTES = (
         "home orders order ask_retry retry reconcile close dialogs dialog take release drafts draft_send "
         "draft_drop rate ai cycle kb kb_topics kb_del ratings services lots lot lot_toggle lot_raise "
-        "lot_ask_del lot_del stats notify logs logs_clear settings diagnostics sim_complete input"
+        "lot_ask_del lot_del stats notify logs logs_clear settings golden golden_check golden_ask_del golden_del "
+        "diagnostics sim_complete input"
     ).split()
 
     async def screen(self, data: str):
@@ -423,6 +455,14 @@ class Panel:
             return f"Не получилось: {error}\n\n{PROMPTS[kind]}", [[("✖️ Отмена", "home")]]
         self.pending = None
         return result
+
+    def is_secret(self, text: str) -> bool:
+        """Такое сообщение нужно удалить из чата, даже если бот перезапускался и не ждал ключ."""
+        return bool(self.pending and self.pending[0] == "golden_key") or looks_like_key(text.strip())
+
+    async def in_golden_key(self, text, _):
+        await self.app.account.save(text)
+        return await self.golden()
 
     async def in_test_ai(self, text, _):
         lot_id, question = split_lot(text)
@@ -523,8 +563,21 @@ def build_dispatcher(app, scheduler) -> Dispatcher:
     async def on_text(message: Message):
         if message.text is None:
             return
-        text, rows = await panel.text_input(message.text)
-        await message.answer(cut(text, 4000), reply_markup=keyboard(rows))
+        raw, warning = message.text, ""
+        if not raw.startswith("/") and panel.is_secret(raw):
+            # Сначала убираем ключ из переписки, потом обрабатываем.
+            try:
+                await message.delete()
+            except Exception:
+                warning = "⚠️ Не удалось удалить сообщение с ключом. Удалите его вручную.\n\n"
+            if not panel.pending or panel.pending[0] != "golden_key":
+                panel.pending = None
+                await message.answer(
+                    warning + "Это похоже на golden_key, поэтому сообщение не обрабатывалось.",
+                    reply_markup=keyboard([[("🔑 Аккаунт FunPay", "golden")], HOME]))
+                return
+        text, rows = await panel.text_input(raw)
+        await message.answer(warning + cut(text, 4000), reply_markup=keyboard(rows))
 
     @dispatcher.callback_query()
     async def on_button(query: CallbackQuery):
