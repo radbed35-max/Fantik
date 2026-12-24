@@ -2,7 +2,7 @@
 
 import json
 
-from integrations.funpay.live import BOT_MARK, LiveFunPay, match_lot
+from integrations.funpay.live import BOT_MARK, FunPayError, LiveFunPay, match_lot
 from integrations.provider.base import ProviderError
 from integrations.provider.smm import SmmPanel
 from scheduler.runner import Scheduler
@@ -157,3 +157,26 @@ async def test_service_search_and_binding(app):
     assert "от 10 до 1000" in text
     text, _ = await panel.text_input("634 100")
     assert "услуга 634" in text and panel.pending is None
+
+
+async def test_broken_sales_page_does_not_block_chats_and_error_is_shown(app, llm):
+    client, site = await live(app)
+    app.db.set("draft_only", "0")
+
+    async def request(method, path, **kwargs):
+        if path.startswith("orders/trade"):
+            return "<html></html>"
+        return await site(method, path, **kwargs)
+
+    client._request = request
+    await cycle(app, client)
+    site.say(7, "привет")
+    await cycle(app, client)
+    assert len(site.sent) == 1
+
+    async def refused(method, path, **kwargs):
+        raise FunPayError("runner/: HTTP 400")
+
+    client._request = refused
+    await cycle(app, client)
+    assert "HTTP 400" in client.name

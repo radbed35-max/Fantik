@@ -6,6 +6,7 @@ FunPayAPI проекта FunPay Cardinal (github.com/sidor0912/FunPayCardinal).
 
 import asyncio
 import json
+import logging
 import re
 import time
 import unicodedata
@@ -21,6 +22,7 @@ BASE = "https://funpay.com/"
 # Невидимый символ в начале сообщений бота, как в FunPay Cardinal.
 BOT_MARK = "\u2061"
 ORDERS_EVERY = 30
+log = logging.getLogger("funpay")
 
 
 class FunPayError(Exception):
@@ -85,12 +87,15 @@ class LiveFunPay:
         self._key = self._csrf = self._phpsessid = ""
         self._user_id = 0
         self._orders_at = 0.0
+        self.error: str | None = None  # None — ещё не подключались
         self._http: aiohttp.ClientSession | None = None
         self._login_lock = asyncio.Lock()
 
     @property
     def name(self) -> str:
-        return "настоящий сайт" if self.account.saved else "не подключены (нужен golden_key)"
+        if not self.account.saved:
+            return "не подключены (нужен golden_key)"
+        return f"ошибка — {self.error}" if self.error else "настоящий сайт"
 
     # ---------- запросы ----------
 
@@ -98,7 +103,7 @@ class LiveFunPay:
         if self._http is None:
             self._http = aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=20), cookie_jar=aiohttp.DummyCookieJar())
-        url = BASE + path
+        url, where = BASE + path, path.split("?")[0]
         for _ in range(3):
             cookies = f"golden_key={self._key}" + (f"; PHPSESSID={self._phpsessid}" if self._phpsessid else "")
             headers = {"User-Agent": "Mozilla/5.0", "Cookie": cookies, **kwargs.get("headers", {})}
@@ -106,22 +111,25 @@ class LiveFunPay:
                     method, url, data=kwargs.get("data"), headers=headers, allow_redirects=False) as response:
                 if "PHPSESSID" in response.cookies:
                     self._phpsessid = response.cookies["PHPSESSID"].value
+                if response.status == 403 or response.headers.get("Location", "").endswith("account/login"):
+                    self._csrf = ""
+                    raise FunPayError(f"{where}: FunPay не принял golden_key (HTTP {response.status})")
                 if response.status in (301, 302) and method == "GET":
                     url = response.headers.get("Location", "")
                     # Ключ отправляется только на funpay.com; переход на вход означает отказ.
-                    if url.startswith(BASE) and not url.endswith("account/login"):
+                    if url.startswith(BASE):
                         continue
                 if response.status != 200:
                     self._csrf = ""  # в следующий раз войдём заново
-                    raise FunPayError(f"HTTP {response.status}")
+                    raise FunPayError(f"{where}: HTTP {response.status}")
                 return await response.text()
-        raise FunPayError("слишком много перенаправлений")
+        raise FunPayError(f"{where}: слишком много перенаправлений")
 
     async def _api(self, path: str, **kwargs):
         answer = json.loads(await self._request(kwargs.pop("method", "GET"), path, **kwargs))
         if answer.get("status") != "SUCCESS":
             self._csrf = ""
-            raise FunPayError("FunPay отклонил запрос")
+            raise FunPayError(f"{path}: FunPay отклонил запрос")
         return answer["data"]
 
     async def _login(self) -> None:
@@ -152,30 +160,54 @@ class LiveFunPay:
     async def poll(self) -> list[Event]:
         if not self.account.saved:
             return []
+        try:
+            events = await self._poll()
+        except Exception as error:
+            # Свои сообщения FunPayError не содержат секретов, у чужих берём только тип.
+            self._report(str(error) if isinstance(error, FunPayError) else type(error).__name__)
+            raise
+        self._report("")
+        return events
+
+    def _report(self, error: str) -> None:
+        if error == self.error:
+            return
+        self.error = error
+        if error:
+            log.warning("FunPay: %s", error)
+            self.db.log("error", "funpay", error)
+        else:
+            log.info("FunPay: чаты читаются")
+
+    async def _poll(self) -> list[Event]:
         await self._login()
         answer = await self._runner([{"type": "chat_bookmarks", "id": self._user_id, "tag": "", "data": False}])
         chats = next((parse_bookmarks(o["data"]["html"]) for o in answer["objects"]
                       if o.get("type") == "chat_bookmarks" and o.get("data")), [])
         if self.db.get("fp_account") != str(self._user_id):
             await self._start(chats)
-            return []
+            self._orders_at = 0.0  # прежние заказы отметить сразу
         events = await self._messages(chats)
+        if events:
+            log.info("новых сообщений: %d", len(events))
         if time.time() - self._orders_at >= ORDERS_EVERY:
             self._orders_at = time.time()
             try:
                 events += await self._orders()
             except Exception as error:
-                self.db.log("error", "funpay", f"заказы: {type(error).__name__}")
+                detail = str(error) if isinstance(error, FunPayError) else type(error).__name__
+                log.warning("заказы: %s", detail)
+                self.db.log("error", "funpay", f"заказы: {detail}")
         return events
 
     async def _start(self, chats: list[dict]) -> None:
         """Первое подключение: всё, что уже есть, не обрабатываем (без ответов и накрутки задним числом)."""
-        for order in parse_sales(await self._request("GET", "orders/trade?state=paid")):
-            self.db.claim_event(f"order:{order['id']}")
+        self.db.run("DELETE FROM settings WHERE key='fp_orders'")
         self.db.run("DELETE FROM settings WHERE key LIKE 'fp_seen:%'")
         self.db.set("fp_baseline", str(max((c["last"] for c in chats), default=0)))
         self.db.set("fp_account", str(self._user_id))
-        self.db.log("info", "funpay", "чаты и заказы подключены")
+        self.db.log("info", "funpay", "чаты подключены")
+        log.info("чаты подключены, старые сообщения пропущены")
 
     async def _messages(self, chats: list[dict]) -> list[Event]:
         events = []
@@ -201,6 +233,7 @@ class LiveFunPay:
                                         "\n".join(texts)[-2000:], await self._viewing(chat["node"])))
                 self.db.set(f"fp_seen:{chat['node']}", str(max(last, chat["last"])))
             except Exception as error:
+                log.warning("чат не прочитан: %s", type(error).__name__)
                 self.db.log("error", "funpay", f"чат не прочитан: {type(error).__name__}")
         return events
 
@@ -218,7 +251,13 @@ class LiveFunPay:
     async def _orders(self) -> list[Event]:
         events = []
         lots = self.db.all("SELECT id,title FROM lots")
-        for sale in parse_sales(await self._request("GET", "orders/trade?state=paid")):
+        sales = parse_sales(await self._request("GET", "orders/trade?state=paid"))
+        if self.db.get("fp_orders") != "1":  # первое чтение: прежние заказы не накручиваем
+            for sale in sales:
+                self.db.claim_event(f"order:{sale['id']}")
+            self.db.set("fp_orders", "1")
+            return []
+        for sale in sales:
             event_id = f"order:{sale['id']}"
             if self.db.one("SELECT 1 FROM events WHERE id=?", event_id):
                 continue
