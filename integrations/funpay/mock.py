@@ -40,5 +40,8 @@ class MockFunPay:
         self.raised.append(lot_id)
         return RaiseResult(True)
 
+    async def is_paid(self, order_id: str) -> bool:
+        return True
+
     async def ping(self) -> bool:
         return self.online

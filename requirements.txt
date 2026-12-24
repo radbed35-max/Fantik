@@ -1,3 +1,4 @@
 aiogram==3.34.0
 openai==3.76.1
 cryptography==51.0.1
+beautifulsoup4==4.15.0

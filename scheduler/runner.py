@@ -26,7 +26,11 @@ class Scheduler:
                 if not self.app.db.claim_event(event.id):
                     return
                 if event.kind == "message":
-                    await asyncio.wait_for(self.app.assistant.on_message(event), 90)
+                    if await asyncio.wait_for(self.app.orders.take_link(event), 90):
+                        self.app.assistant.log_incoming(event)
+                        await self.app.notify("message", f"💬 {event.buyer}: {event.text[:1000]}")
+                    else:
+                        await asyncio.wait_for(self.app.assistant.on_message(event), 90)
                 elif event.kind == "order_paid":
                     await asyncio.wait_for(self.app.orders.on_paid(event), 90)
                 elif event.kind in ("review", "order_confirmed"):

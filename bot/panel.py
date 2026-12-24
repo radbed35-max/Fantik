@@ -38,7 +38,11 @@ PROMPTS = {
     "reply": "Напишите ответ покупателю одним сообщением.",
     "lot_add": "Новый лот одной строкой:\nID | название | цена | описание",
     "lot_interval": "Интервал поднятия в минутах (целое число, 0 — убрать).",
-    "lot_service": "ID услуги поставщика и количество через пробел, например: 15 1000. Отправьте «-», чтобы отвязать.",
+    "lot_service": (
+        "Отправьте ID услуги и количество за 1 купленную штуку через пробел, например: 634 1000.\n"
+        "Чтобы найти ID, отправьте слова для поиска, например: telegram подписчики.\n"
+        "«-» отключает автонакрутку этого лота."
+    ),
     "sim_message": "Тест: напишите сообщение от покупателя. Можно начать с «lot:ID ».",
     "sim_order": "Тест: ID лота, ссылка, количество, цена через пробел.\nНапример: 123 https://t.me/channel 100 150",
 }
@@ -87,7 +91,7 @@ class Panel:
             f"{stop}\n\nАккаунт FunPay: {self.app.account.state}\n"
             f"Заказы и сообщения FunPay: {self.app.funpay.name}\nПоставщик: {self.app.provider.name}\n"
             f"ИИ: {llm}; режим: {mode}\n\n"
-            f"Заказов в работе: {count('SELECT COUNT(*) FROM orders WHERE status IN (\"new\",\"sending\",\"in_progress\")')}\n"
+            f"Заказов в работе: {count('SELECT COUNT(*) FROM orders WHERE status IN (\"new\",\"waiting\",\"sending\",\"in_progress\")')}\n"
             f"Требуют внимания: {count('SELECT COUNT(*) FROM orders WHERE status IN (\"failed\",\"unknown\",\"attention\")')}\n"
             f"Переданных диалогов: {count('SELECT COUNT(*) FROM dialogs WHERE handed=1')}\n"
             f"Черновиков: {count('SELECT COUNT(*) FROM drafts WHERE status=\"pending\"')}"
@@ -313,14 +317,16 @@ class Panel:
             return "Лот не найден", [[("⬅️ Лоты", "lots")]]
         when = lambda ts: time.strftime("%d.%m %H:%M", time.localtime(ts)) if ts else "—"
         text = (
-            f"{l['title']} (ID {l['id']})\nЦена: {l['price'] if l['price'] is not None else '—'}\n{l['description']}\n\n"
+            f"{l['title']} (ID {l['id']})\nАвтонакрутка: "
+            + (f"услуга {l['service_id']}, {l['quantity']} за 1 шт." if l["service_id"] else "выключена")
+            + f"\nЦена: {l['price'] if l['price'] is not None else '—'}\n{l['description']}\n\n"
             f"Автоподнятие: {'вкл' if l['raise_enabled'] else 'выкл'}\nИнтервал: {l['interval_min'] or 'не задан'} мин\n"
             f"Последнее поднятие: {when(l['last_raise'])}\nСледующее: {when(l['next_raise'])}\n"
             f"Результат: {l['last_result'] or '—'}"
         )
         return text, [
             [(f"{mark(l['raise_enabled'])} Автоподнятие", f"lot_toggle:{arg}"), ("⏱ Интервал", f"input:lot_interval:{arg}")],
-            [("⬆️ Поднять сейчас", f"lot_raise:{arg}"), ("🔌 Услуга", f"input:lot_service:{arg}")],
+            [("⬆️ Поднять сейчас", f"lot_raise:{arg}"), ("🚀 Автонакрутка", f"input:lot_service:{arg}")],
             [("🗑 Удалить", f"lot_ask_del:{arg}"), ("⬅️ Лоты", "lots")], HOME,
         ]
 
@@ -397,7 +403,8 @@ class Panel:
         account = self.app.account
         text = (
             f"🔑 Аккаунт FunPay: {account.state}\n\n"
-            "Ключ нужен для проверки входа. Лоты копируются из профиля; заказы, сообщения и поднятие работают в тестовом режиме."
+            "С ключом бот читает и пишет в чаты и берёт новые заказы. Поднятие лотов пока не работает.\n\n"
+            "Ответы ИИ уходят черновиками вам, пока включено «ИИ → Только подготовка ответа»."
         )
         rows = [[("✍️ Заменить golden_key" if account.saved else "✍️ Вставить golden_key", "input:golden_key")]]
         if account.saved:
@@ -475,11 +482,12 @@ class Panel:
             self.pending = None
             return await self.home()
         kind, extra = self.pending
+        self.pending = None
         try:
             result = await getattr(self, f"in_{kind}")(text.strip(), extra)
         except ValueError as error:
+            self.pending = (kind, extra)
             return f"Не получилось: {error}\n\n{PROMPTS[kind]}", [[("✖️ Отмена", "home")]]
-        self.pending = None
         return result
 
     def is_secret(self, text: str) -> bool:
@@ -539,15 +547,39 @@ class Panel:
         return await self.lot(lot_id)
 
     async def in_lot_service(self, text, lot_id):
+        services = getattr(self.app.provider, "services", None)
+        words = text.split()
         if text == "-":
             service, quantity = None, None
-        else:
-            service, quantity = text.split()
-            quantity = int(quantity)
+        elif len(words) == 2 and words[0].isdigit() and words[1].isdigit():
+            service, quantity = words[0], int(words[1])
             if quantity <= 0:
                 raise ValueError("количество должно быть больше нуля")
+            if services:
+                info = (await self.provider_services()).get(service)
+                if not info:
+                    raise ValueError("такой услуги нет на панели")
+                if not int(info["min"]) <= quantity <= int(info["max"]):
+                    raise ValueError(f"для этой услуги количество от {info['min']} до {info['max']}")
+        elif services:
+            found = [s for s in (await self.provider_services()).values()
+                     if all(w.lower() in f"{s['name']} {s.get('category', '')}".lower() for w in words)]
+            found.sort(key=lambda s: float(s["rate"]))
+            body = "\n\n".join(f"{s['service']}: {cut(s['name'], 150)}\n{s['rate']} за 1000, от {s['min']} до {s['max']}"
+                                for s in found[:15]) or "Ничего не нашлось."
+            self.pending = ("lot_service", lot_id)
+            return (f"Найдено: {len(found)}, самые дешёвые:\n\n{body}\n\n{PROMPTS['lot_service']}",
+                    [[("✖️ Отмена", f"lot:{lot_id}")]])
+        else:
+            raise ValueError("нужны ID услуги и количество числами")
         self.db.run("UPDATE lots SET service_id=?, quantity=? WHERE id=?", service, quantity, lot_id)
-        return await self.services()
+        return await self.lot(lot_id)
+
+    async def provider_services(self) -> dict:
+        try:
+            return await self.app.provider.services()
+        except Exception as error:
+            raise ValueError(f"панель накрутки недоступна ({type(error).__name__}: {error})") from error
 
     async def in_sim_message(self, text, _):
         lot_id, message = split_lot(text)

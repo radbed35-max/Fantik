@@ -13,10 +13,12 @@ class Config:
     llm_base_url: str
     llm_model: str
     data_dir: Path
+    provider_url: str = ""
+    provider_key: str = ""
 
     @property
     def secrets(self) -> list[str]:
-        return [s for s in (self.bot_token, self.llm_api_key) if s]
+        return [s for s in (self.bot_token, self.llm_api_key, self.provider_key) if s]
 
 
 def load_env_file(path: Path = Path(".env")) -> None:
@@ -38,4 +40,6 @@ def load_config() -> Config:
         llm_base_url=env("LLM_API_BASE_URL") or "https://api.groq.com/openai/v1",
         llm_model=env("LLM_MODEL") or "openai/gpt-oss-120b",
         data_dir=Path(env("DATA_DIR") or "data"),
+        provider_url=env("PROVIDER_API_URL", "").strip(),
+        provider_key=env("PROVIDER_API_KEY", "").strip(),
     )

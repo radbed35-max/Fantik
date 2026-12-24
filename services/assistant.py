@@ -13,7 +13,7 @@ MAX_REPLIES_PER_HOUR = 12
 
 TONES = {"neutral": "нейтральный", "friendly": "дружелюбный", "business": "деловой"}
 ORDER_STATUS_TEXT = {
-    "new": "оплачен, ожидает запуска", "sending": "запускается", "in_progress": "выполняется",
+    "new": "оплачен, ожидает запуска", "waiting": "оплачен, ждём ссылку от покупателя", "sending": "запускается", "in_progress": "выполняется",
     "completed": "выполнен", "failed": "требует внимания продавца",
     "unknown": "проверяется продавцом", "attention": "требует внимания продавца", "closed": "закрыт",
 }
@@ -116,6 +116,13 @@ class Assistant:
             event.chat_id, event.buyer, event.lot_id, now,
         )
 
+    def log_incoming(self, event: Event) -> None:
+        self.remember(event)
+        self.db.run(
+            "INSERT INTO messages(chat_id,direction,author,text,ts) VALUES(?,?,?,?,?)",
+            event.chat_id, "in", event.buyer, event.text, time.time(),
+        )
+
     async def handover(self, chat_id: str, buyer: str, reason: str, question: str, tell_buyer: bool) -> None:
         self.db.run("UPDATE dialogs SET handed=1, reason=? WHERE chat_id=?", reason, chat_id)
         if tell_buyer and self.db.active("mod_messages"):
@@ -126,11 +133,7 @@ class Assistant:
         await self.notify("handover", f"🙋 Диалог передан вам\n{buyer}: {question[:500]}\nПричина: {reason}")
 
     async def on_message(self, event: Event) -> None:
-        self.remember(event)
-        self.db.run(
-            "INSERT INTO messages(chat_id,direction,author,text,ts) VALUES(?,?,?,?,?)",
-            event.chat_id, "in", event.buyer, event.text, time.time(),
-        )
+        self.log_incoming(event)
         await self.notify("message", f"💬 {event.buyer}: {event.text[:1000]}")
 
         dialog = self.db.one("SELECT * FROM dialogs WHERE chat_id=?", event.chat_id)

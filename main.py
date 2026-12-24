@@ -42,7 +42,7 @@ async def run() -> None:
     if not config.llm_api_key:
         logging.warning("Не задан LLM_API_KEY: вопросы покупателей будут передаваться владельцу")
     bot = Bot(config.bot_token)
-    app = build_app(config, lambda text: bot.send_message(config.owner_id, text))
+    app = build_app(config, lambda text: bot.send_message(config.owner_id, text), live=True)
     scheduler = Scheduler(app)
     dispatcher = build_dispatcher(app, scheduler)
     await scheduler.start()
@@ -50,6 +50,7 @@ async def run() -> None:
         await dispatcher.start_polling(bot, allowed_updates=["message", "callback_query"])
     finally:
         await scheduler.stop()
+        await app.funpay.close()
         await bot.session.close()
 
 
