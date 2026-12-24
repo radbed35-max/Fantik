@@ -1,5 +1,6 @@
 """Сообщения покупателей: классификация, факты, генерация, проверка, отправка или передача."""
 
+import logging
 import time
 
 from database.db import Database
@@ -7,6 +8,8 @@ from integrations.funpay.base import Event, FunPayClient
 from integrations.llm.client import LLMUnavailable
 from services.ai_guard import guard
 from services.notify import Notifier
+
+log = logging.getLogger("assistant")
 
 MIN_REPLY_GAP = 20  # секунд между автоответами в одном диалоге
 MAX_REPLIES_PER_HOUR = 12
@@ -155,12 +158,14 @@ class Assistant:
         answer, reason = await self.generate(event.text, dialog["lot_id"] or "", event.chat_id)
         draft_only = self.db.flag("draft_only")
         if reason:
+            log.info("сообщение передано владельцу: %s", reason)
             await self.handover(event.chat_id, event.buyer, reason, event.text, tell_buyer=not draft_only)
             return
         # Пока ИИ отвечал, владелец мог остановить автоматику.
         if not self.db.active("mod_messages") or not self.db.flag("auto_replies"):
             return
         if draft_only or self.db.flag("draft_only"):
+            log.info("ответ сохранён черновиком, покупателю не отправлен")
             self.db.run(
                 "INSERT INTO drafts(chat_id,question,text,ts) VALUES(?,?,?,?)",
                 event.chat_id, event.text, answer, time.time(),
@@ -169,5 +174,6 @@ class Assistant:
             return
         try:
             await self.send(event.chat_id, answer, "bot")
+            log.info("ответ отправлен покупателю")
         except Exception as error:
             await self.handover(event.chat_id, event.buyer, f"не удалось отправить ({type(error).__name__})", event.text, False)
