@@ -1,0 +1,17 @@
+[Unit]
+Description=Fantik FunPay Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=fantik
+WorkingDirectory=/opt/fantik
+ExecStart=/opt/fantik/.venv/bin/python main.py
+Restart=always
+RestartSec=10
+KillSignal=SIGINT
+TimeoutStopSec=45
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
